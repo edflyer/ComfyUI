@@ -919,17 +919,24 @@ class _AssetSeeder:
         t_sync = time.perf_counter()
         assert self._scan_state is not None
         scan_state = self._scan_state
+        should_stop = lambda: self._check_pause_and_cancel(_ScanStage.FAST_SCAN)
+
+        walk = list_output_for_rescan() if by_listing else None
+        if should_stop():
+            return total_created, skipped_existing, 0
+
         for r in roots:
-            if self._check_pause_and_cancel(_ScanStage.FAST_SCAN):
+            if should_stop():
                 return total_created, skipped_existing, 0
             if by_listing:
-                live_references = live_references_safely(r)
+                scoped = list(walk.listings.keys()) if walk is not None else []
+                live_references = live_references_safely(r, scoped_prefixes=scoped)
                 existing_paths.update(live_references)
             else:
                 marked_before = scan_state.missing_marked
                 existing_paths.update(
                     sync_root_safely(
-                        r, scan_state, lambda: self._check_pause_and_cancel(_ScanStage.FAST_SCAN)
+                        r, scan_state, should_stop
                     )
                 )
                 self._emit_marked_missing(r, scan_state.missing_marked - marked_before)
@@ -939,21 +946,13 @@ class _AssetSeeder:
             len(existing_paths),
         )
 
-        if self._check_pause_and_cancel(_ScanStage.FAST_SCAN):
+        if should_stop():
             return total_created, skipped_existing, 0
 
         t_collect = time.perf_counter()
-        walk = list_output_for_rescan() if by_listing else None
-        should_stop = lambda: self._check_pause_and_cancel(_ScanStage.FAST_SCAN)
         paths = walk.files if walk is not None else collect_paths_for_roots(roots, scan_state, should_stop)
-        # A cancel during the walk leaves paths partial.
         if should_stop():
             return total_created, skipped_existing, 0
-        logging.debug(
-            "Fast scan: collect_paths took %.3fs (%d paths found)",
-            time.perf_counter() - t_collect,
-            len(paths),
-        )
         if walk is not None:
             scan_state.dirs_listed += walk.dirs_listed
             vanished, unlisted = unlisted_references(live_references, walk.listings, scan_state)

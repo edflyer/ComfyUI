@@ -14,6 +14,9 @@ import time
 import random
 import logging
 
+import shutil
+import threading
+
 from PIL import Image, ImageOps, ImageSequence
 from PIL.PngImagePlugin import PngInfo
 
@@ -1683,6 +1686,12 @@ class SaveImage:
                     "tooltip": "The prefix for the file to save. This may include formatting information such as %date:yyyy-MM-dd% or %Empty Latent Image.width% to include values from nodes."
                 })
             },
+            "optional": {
+                "output_is_network_share": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Check output counter first, reserve filename, stage PNG in local temp, copy to output share, then purge temp."
+                }),
+            },
             "hidden": {
                 "prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"
             },
@@ -1699,9 +1708,28 @@ class SaveImage:
     DESCRIPTION = "Saves the input images to your ComfyUI output directory."
     SEARCH_ALIASES = ["save", "save image", "export image", "output image", "write image", "download"]
 
-    def save_images(self, images, filename_prefix="ComfyUI", prompt=None, extra_pnginfo=None):
+    def _copy_and_purge_async(self, temp_file_path, target_file_path, filename):
+        try:
+            shutil.copy2(temp_file_path, target_file_path)
+            if os.path.exists(target_file_path) and os.path.getsize(target_file_path) > 0:
+                os.remove(temp_file_path)
+        except Exception as e:
+            logging.error(f"[SaveImage] Async copy/purge failed for {filename} (file kept in temp): {e}")
+
+    def save_images(self, images, filename_prefix="ComfyUI", output_is_network_share=False, prompt=None, extra_pnginfo=None):
         filename_prefix += self.prefix_append
-        full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(filename_prefix, self.output_dir, images[0].shape[1], images[0].shape[0])
+        # 1. Resolve subfolder and exact next counter against the real output_dir
+        full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(
+            filename_prefix, self.output_dir, images[0].shape[1], images[0].shape[0]
+        )
+
+        use_staged_copy = output_is_network_share and self.type == "output"
+        if use_staged_copy:
+            os.makedirs(full_output_folder, exist_ok=True)
+            temp_root = folder_paths.get_temp_directory()
+            staging_folder = os.path.join(temp_root, subfolder) if subfolder else temp_root
+            os.makedirs(staging_folder, exist_ok=True)
+
         results = list()
         for (batch_number, image) in enumerate(images):
             i = 255. * image.cpu().numpy()
@@ -1717,13 +1745,36 @@ class SaveImage:
 
             filename_with_batch_num = filename.replace("%batch_num%", str(batch_number))
             file = f"{filename_with_batch_num}_{counter:05}_.png"
-            img.save(os.path.join(full_output_folder, file), pnginfo=metadata, compress_level=self.compress_level)
+            target_file_path = os.path.join(full_output_folder, file)
+
+            if use_staged_copy:
+                # 2. Synchronously reserve the filename on the network share so queued/cached prompts increment cleanly
+                with open(target_file_path, "wb"):
+                    pass
+
+                # 3. Write compressed PNG to fast local temp
+                temp_file_path = os.path.join(staging_folder, file)
+                img.save(temp_file_path, pnginfo=metadata, compress_level=self.compress_level)
+
+                # 4. Copy to network output folder and 5. Purge temp file once non-empty target is verified
+                threading.Thread(
+                    target=self._copy_and_purge_async,
+                    args=(temp_file_path, target_file_path, file),
+                    daemon=True
+                ).start()
+            else:
+                img.save(target_file_path, pnginfo=metadata, compress_level=self.compress_level)
+
             results.append({
                 "filename": file,
                 "subfolder": subfolder,
                 "type": self.type
             })
             counter += 1
+            
+            if self.type == "output":
+                from app.assets.scanner import mark_output_dir_dirty
+                mark_output_dir_dirty(full_output_folder)
 
         return { "ui": { "images": results }, "result" : (images,) }
 

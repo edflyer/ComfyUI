@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 from typing import Callable, Literal, NamedTuple, Protocol, TypedDict
+import threading
 
 import folder_paths
 import sqlalchemy as sa
@@ -87,6 +88,33 @@ __all__ = [
 
 
 # Temp is deliberately absent: it is wiped before every scan, so walking it finds nothing.
+_DIRTY_OUTPUT_DIRS_LOCK = threading.Lock()
+_DIRTY_OUTPUT_DIRS: set[str] = set()
+_INITIAL_OUTPUT_SCAN_DONE = False
+
+
+def mark_output_dir_dirty(dir_path: str) -> None:
+    """Record an output directory written to by a save node so the next post-prompt
+    rescan only checks that folder instead of walking the entire share."""
+    if not dir_path:
+        return
+    abs_dir = os.path.abspath(dir_path)
+    with _DIRTY_OUTPUT_DIRS_LOCK:
+        _DIRTY_OUTPUT_DIRS.add(abs_dir)
+
+
+def _active_output_scan_dirs() -> list[str] | None:
+    """Return dirty output directories since the last scan, or None on the very
+    first pass so startup performs one full output scan."""
+    global _INITIAL_OUTPUT_SCAN_DONE
+    with _DIRTY_OUTPUT_DIRS_LOCK:
+        if not _INITIAL_OUTPUT_SCAN_DONE:
+            _INITIAL_OUTPUT_SCAN_DONE = True
+            return None
+        dirs = sorted(_DIRTY_OUTPUT_DIRS)
+        _DIRTY_OUTPUT_DIRS.clear()
+        return dirs
+
 RootType = Literal["models", "input", "output"]
 
 
@@ -465,14 +493,10 @@ def rescans_output_by_listing(roots: tuple[RootType, ...]) -> bool:
     return tuple(roots) == ("output",)
 
 
-def live_references_safely(root: RootType) -> dict[str, list[_ReferenceObservation]]:
-    """The live rows under ``root`` by path, read without touching the filesystem.
-
-    Each is observed as gone (``stat_result=None``): what apply_reference_observations
-    needs to retire it, should its path turn out not to be listed. Empty on failure, as
-    sync_root_safely is.
-    """
-    prefixes = get_scan_prefixes_for_root(root)
+def live_references_safely(
+    root: RootType, scoped_prefixes: list[str] | None = None
+) -> dict[str, list[_ReferenceObservation]]:
+    prefixes = scoped_prefixes if scoped_prefixes is not None else get_scan_prefixes_for_root(root)
     live: dict[str, list[_ReferenceObservation]] = {}
     if not prefixes:
         return live
@@ -604,8 +628,22 @@ def mark_unlisted_references_missing_safely(
 
 
 def list_output_for_rescan() -> ListingWalk:
-    """Walk the output root, listing every directory."""
-    return walk_listings(folder_paths.get_output_directory())
+    """Walk only dirty output directories after startup, or the full output root on boot."""
+    dirty_dirs = _active_output_scan_dirs()
+    if dirty_dirs is None:
+        return walk_listings(folder_paths.get_output_directory())
+
+    merged_files: list[str] = []
+    merged_listings: DirListings = {}
+    dirs_listed = 0
+    for d in dirty_dirs:
+        if not os.path.isdir(d):
+            continue
+        walk = walk_listings(d)
+        merged_files.extend(walk.files)
+        merged_listings.update(walk.listings)
+        dirs_listed += walk.dirs_listed
+    return ListingWalk(files=merged_files, listings=merged_listings, dirs_listed=dirs_listed)
 
 
 def build_asset_specs(
