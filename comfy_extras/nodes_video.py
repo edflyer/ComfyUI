@@ -1,4 +1,7 @@
 import os
+import logging
+import shutil
+import threading
 import av
 import torch
 import folder_paths
@@ -159,14 +162,38 @@ class SaveVideo(io.ComfyNode):
                     tooltip="Auto uses MOV for ProRes, WebM for AV1, and MP4 otherwise.",
                 ),
                 _save_video_codec_input(["auto", "h264", "av1", "prores"], optional=True, hidden=True),
+                io.Boolean.Input(
+                    "output_is_network_share",
+                    default=False,
+                    optional=True,
+                    tooltip="Check output counter first, reserve filename, mux video in local temp, copy to output share, then purge temp.",
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             is_output_node=True,
             outputs=[io.Video.Output("video", tooltip="The input video, unchanged.")],
         )
 
+    @staticmethod
+    def _copy_and_purge_async(temp_file_path: str, target_file_path: str, filename: str) -> None:
+        try:
+            shutil.copy2(temp_file_path, target_file_path)
+            if os.path.exists(target_file_path) and os.path.getsize(target_file_path) > 0:
+                os.remove(temp_file_path)
+            from app.assets.scanner import mark_output_dir_dirty
+            mark_output_dir_dirty(os.path.dirname(target_file_path))
+        except Exception as e:
+            logging.error(f"[SaveVideo] Async copy/purge failed for {filename} (file kept in temp): {e}")
+
     @classmethod
-    def execute(cls, video: Input.Video, filename_prefix, format: io.DynamicCombo.Type | str, codec: io.DynamicCombo.Type | None = None) -> io.NodeOutput:
+    def execute(
+        cls,
+        video: Input.Video,
+        filename_prefix,
+        format: io.DynamicCombo.Type | str,
+        codec: io.DynamicCombo.Type | None = None,
+        output_is_network_share: bool = False,
+    ) -> io.NodeOutput:
         if isinstance(format, dict):
             format_name = format["format"]
             codec = format.get("codec") or codec
@@ -195,13 +222,45 @@ class SaveVideo(io.ComfyNode):
             if len(metadata) > 0:
                 saved_metadata = metadata
         file = f"{filename}_{counter:05}_.{Types.VideoContainer.get_extension(format_name)}"
-        video.save_to(
-            os.path.join(full_output_folder, file),
-            format=Types.VideoContainer(format_name),
-            codec=Types.VideoCodec(codec_name),
-            metadata=saved_metadata,
-            crf=encoding.get("crf"),
-        )
+        target_file_path = os.path.join(full_output_folder, file)
+
+        if output_is_network_share:
+            os.makedirs(full_output_folder, exist_ok=True)
+            # 1. Synchronously reserve the filename on the network share so queued prompts increment cleanly
+            with open(target_file_path, "wb"):
+                pass
+
+            # 2. Mux video container to fast local temp SSD
+            temp_root = folder_paths.get_temp_directory()
+            staging_folder = os.path.join(temp_root, subfolder) if subfolder else temp_root
+            os.makedirs(staging_folder, exist_ok=True)
+            temp_file_path = os.path.join(staging_folder, file)
+
+            video.save_to(
+                temp_file_path,
+                format=Types.VideoContainer(format_name),
+                codec=Types.VideoCodec(codec_name),
+                metadata=saved_metadata,
+                crf=encoding.get("crf"),
+            )
+
+            # 3. Copy to network output folder, purge temp file, and re-flag dirty dir once non-empty file lands
+            threading.Thread(
+                target=cls._copy_and_purge_async,
+                args=(temp_file_path, target_file_path, file),
+                daemon=True,
+            ).start()
+        else:
+            video.save_to(
+                target_file_path,
+                format=Types.VideoContainer(format_name),
+                codec=Types.VideoCodec(codec_name),
+                metadata=saved_metadata,
+                crf=encoding.get("crf"),
+            )
+
+        from app.assets.scanner import mark_output_dir_dirty
+        mark_output_dir_dirty(full_output_folder)
 
         return io.NodeOutput(video, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, io.FolderType.output)]))
 

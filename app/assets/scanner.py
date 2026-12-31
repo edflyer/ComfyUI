@@ -1104,6 +1104,9 @@ def enrich_asset(
         if dims:
             system_metadata.update(dims)
         record.system_metadata = {**(record.system_metadata or {}), **system_metadata}
+        if mime_type and mime_type.startswith("video/") and record.preview_id is None:
+            from app.assets.previews import generate_video_preview_sync
+            generate_video_preview_sync(session, record, file_path)
 
     if stored_hash:
         content.hash = stored_hash

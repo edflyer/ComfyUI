@@ -29,6 +29,76 @@ VIDEO_ENCODERS = {
     VideoCodec.AV1: "libsvtav1",
     VideoCodec.PRORES: "prores_ks",
 }
+
+_HW_ENCODER_CANDIDATES: dict[VideoCodec, tuple[str, ...]] = {
+    VideoCodec.H264: ("h264_nvenc", "h264_amf", "h264_vaapi"),
+    VideoCodec.AV1: ("av1_nvenc", "av1_amf", "av1_vaapi"),
+}
+_HW_PROBE_CACHE: dict[tuple[VideoCodec, str], tuple[str, object | None] | None] = {}
+
+
+def _resolve_hardware_encoder(
+    codec: VideoCodec, pix_fmt: str, width: int, height: int, rate: Fraction
+) -> tuple[str, object | None] | None:
+    """Probe and cache the fastest available GPU encoder (NVENC -> AMF -> VAAPI)
+    for the current OS/GPU, returning ``(encoder_name, hw_device_ctx)`` or ``None``."""
+    if codec not in _HW_ENCODER_CANDIDATES or pix_fmt.startswith("yuva"):
+        return None
+
+    cache_key = (codec, pix_fmt)
+    if cache_key in _HW_PROBE_CACHE:
+        return _HW_PROBE_CACHE[cache_key]
+
+    for enc_name in _HW_ENCODER_CANDIDATES[codec]:
+        try:
+            av.codec.Codec(enc_name, "w")
+        except Exception:
+            continue
+
+        try:
+            if enc_name.endswith("_vaapi"):
+                if not os.path.exists("/dev/dri/renderD128"):
+                    continue
+                hw_ctx = av.hwdevice.HWDeviceContext("vaapi", "/dev/dri/renderD128")
+                ctx = av.CodecContext.create(enc_name, "w")
+                ctx.width = max(64, width)
+                ctx.height = max(64, height)
+                ctx.pix_fmt = "vaapi"
+                ctx.time_base = Fraction(1, 30)
+                ctx.hw_device_ctx = hw_ctx
+                frames_ctx = av.hwframe.HWFramesContext(hw_ctx, width=ctx.width, height=ctx.height, sw_format=pix_fmt)
+                ctx.hw_frames_ctx = frames_ctx
+                ctx.open()
+                _HW_PROBE_CACHE[cache_key] = (enc_name, hw_ctx)
+                logging.info("[VideoHW] Selected Linux VAAPI hardware encoder: %s (%s)", enc_name, pix_fmt)
+                return _HW_PROBE_CACHE[cache_key]
+            else:
+                ctx = av.CodecContext.create(enc_name, "w")
+                ctx.width = max(64, width)
+                ctx.height = max(64, height)
+                ctx.pix_fmt = pix_fmt
+                ctx.time_base = Fraction(1, 30)
+                ctx.open()
+                _HW_PROBE_CACHE[cache_key] = (enc_name, None)
+                logging.info("[VideoHW] Selected GPU hardware encoder: %s (%s)", enc_name, pix_fmt)
+                return _HW_PROBE_CACHE[cache_key]
+        except Exception:
+            continue
+
+    _HW_PROBE_CACHE[cache_key] = None
+    return None
+
+
+def _hw_encoder_options(encoder_name: str, crf: float | None, preset: str | None = None) -> dict[str, str]:
+    qp = str(int(round(crf if crf is not None else (24 if encoder_name.startswith("av1") else 18))))
+    if encoder_name.endswith("_nvenc"):
+        return {"rc": "constqp", "qp": qp, "preset": preset if preset and preset.startswith("p") else "p4"}
+    if encoder_name.endswith("_amf"):
+        return {"rc": "cqp", "qp_i": qp, "qp_p": qp, "quality": "balanced"}
+    if encoder_name.endswith("_vaapi"):
+        return {"qp": qp}
+    return {}
+    
 VIDEO_CONTAINER_FORMATS = {
     VideoContainer.MP4: "mp4",
     VideoContainer.MKV: "matroska",
@@ -1473,12 +1543,33 @@ class VideoFromComponents(VideoInput):
                     output.metadata[key] = json.dumps(value)
 
             frame_rate = Fraction(round(self.__components.frame_rate * 1000), 1000)
-            # Create a video stream
-            video_stream = output.add_stream(VIDEO_ENCODERS[output_codec], rate=frame_rate)
-            video_stream.width = self.__components.images.shape[2]
-            video_stream.height = self.__components.images.shape[1]
-            video_stream.pix_fmt = pix_fmt
-            video_stream.options = video_encoder_options(output_codec, crf, preset, pix_fmt)
+            vid_w = self.__components.images.shape[2]
+            vid_h = self.__components.images.shape[1]
+            hw_enc = _resolve_hardware_encoder(output_codec, pix_fmt, vid_w, vid_h, frame_rate)
+            vaapi_frames_ctx = None
+
+            if hw_enc is not None:
+                hw_name, hw_ctx = hw_enc
+                video_stream = output.add_stream(hw_name, rate=frame_rate)
+                video_stream.width = vid_w
+                video_stream.height = vid_h
+                if hw_ctx is not None:
+                    video_stream.pix_fmt = "vaapi"
+                    video_stream.codec_context.hw_device_ctx = hw_ctx
+                    vaapi_frames_ctx = av.hwframe.HWFramesContext(
+                        hw_ctx, width=vid_w, height=vid_h, sw_format=pix_fmt
+                    )
+                    video_stream.codec_context.hw_frames_ctx = vaapi_frames_ctx
+                else:
+                    video_stream.pix_fmt = pix_fmt
+                video_stream.options = _hw_encoder_options(hw_name, crf, preset)
+            else:
+                video_stream = output.add_stream(VIDEO_ENCODERS[output_codec], rate=frame_rate)
+                video_stream.width = vid_w
+                video_stream.height = vid_h
+                video_stream.pix_fmt = pix_fmt
+                video_stream.options = video_encoder_options(output_codec, crf, preset, pix_fmt)
+
             if color_space is not None:
                 set_video_color_properties(video_stream.codec_context, color_space)
 
@@ -1518,6 +1609,11 @@ class VideoFromComponents(VideoInput):
                 frame = frame.reformat(format=pix_fmt, dst_colorspace=dst_colorspace)
                 if color_space is not None:
                     set_video_color_properties(frame, color_space)
+                if vaapi_frames_ctx is not None:
+                    hw_frame = vaapi_frames_ctx.alloc()
+                    hw_frame.hwupload(frame)
+                    hw_frame.pts = frame.pts
+                    frame = hw_frame
                 packet = video_stream.encode(frame)
                 output.mux(packet)
 

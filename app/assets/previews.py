@@ -130,3 +130,51 @@ async def generate_upload_preview(asset_id: str, path: str | None, preview_id: s
     if linked is not None:
         emit("previews.generated", elapsed_ms=int((time.monotonic() - started) * 1000))
     return linked
+    
+def generate_video_preview_sync(session, asset_record: Asset, file_path: str) -> str | None:
+    """Decode the first frame of a video into a lightweight local 320px WEBP preview
+    and link it to ``asset_record.preview_id`` so the UI grid loads a fast local poster
+    instead of streaming raw video over SMB."""
+    if asset_record.preview_id is not None:
+        return asset_record.preview_id
+
+    preview_id = str(uuid.uuid4())
+    directory = folder_paths.get_previews_directory()
+    out_path = os.path.join(directory, f"{preview_id}.webp")
+
+    try:
+        with av.open(file_path) as container:
+            frame = next(container.decode(video=0), None)
+            if frame is None:
+                return None
+            img = frame.to_image()
+            if img.width > 320:
+                new_h = max(1, int(img.height * (320 / img.width)))
+                img = img.resize((320, new_h), Image.Resampling.BILINEAR)
+            buffer = io.BytesIO()
+            img.save(buffer, format="WEBP", quality=75)
+            webp_bytes = buffer.getvalue()
+
+        os.makedirs(directory, exist_ok=True)
+        with open(out_path, "wb") as f:
+            f.write(webp_bytes)
+
+        mtime_ns = os.stat(out_path).st_mtime_ns
+        content = create_content(session, out_path, size_bytes=len(webp_bytes), mtime_ns=mtime_ns)
+        preview_record = create_record(
+            session,
+            content.id,
+            f"{preview_id}.webp",
+            mime_type="image/webp",
+            tags=["preview"],
+            system_metadata={"kind": "image", "width": img.width, "height": img.height},
+        )
+        asset_record.preview_id = preview_record.id
+        return preview_record.id
+    except Exception as exc:
+        if os.path.exists(out_path):
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        return None

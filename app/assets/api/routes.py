@@ -14,11 +14,29 @@ import logging
 import os
 import urllib.parse
 import uuid
+import threading
 from datetime import timezone
 from typing import Any
 
 from aiohttp import web
 from pydantic import ValidationError
+
+from datetime import datetime, timezone
+
+def _get_startup_db_cutoff() -> datetime | None:
+    try:
+        from app.database.db import create_session
+        from app.assets.database.models import Asset
+        with create_session() as s:
+            return s.query(Asset.created_at).order_by(Asset.created_at.desc()).limit(1).scalar()
+    except Exception:
+        return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+_SESSION_START_UTC = datetime.now(timezone.utc).replace(tzinfo=None)
+_PRIOR_SESSION_CAP = 20
+_MAX_VISIBLE_ASSETS = 240
+_CAP_SENTINEL_ID = "00000000-0000-0000-0000-000000000020"
 
 import folder_paths
 from app import user_manager
@@ -123,7 +141,6 @@ def get_query_dict(request: web.Request) -> dict[str, Any]:
 # The assets system is not yet fully implemented,
 # do not rely on the code in /app/assets remaining the same.
 
-
 def register_assets_routes(
     app: web.Application,
     user_manager_instance: user_manager.UserManager | None = None,
@@ -132,6 +149,10 @@ def register_assets_routes(
     if user_manager_instance is not None:
         USER_MANAGER = user_manager_instance
         _ASSETS_ENABLED = True
+    import nodes
+    web_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "web")
+    if os.path.isdir(web_dir):
+        nodes.EXTENSION_WEB_DIRS["assets_inline_video"] = web_dir
     app.add_routes(ROUTES)
 
 
@@ -447,11 +468,45 @@ def _uncounted_total(q: schemas_in.ListAssetsQuery, rows: int, has_more: bool) -
     return skipped + rows + (1 if has_more else 0)
 
 
+def _generate_missing_video_thumbs_bg(items: list[tuple[str, str, str]]) -> None:
+    """Background worker that generates cached 320px WEBP posters only for the
+    videos inside the active session + prior-20 window."""
+    from app.assets.previews import generate_video_preview_sync
+    from app.database.db import create_write_session
+
+    try:
+        logging.info("[VideoThumb] Generating WEBP thumbnails for %d video(s)...", len(items))
+        for record_id, file_path, name in items:
+            try:
+                with create_write_session() as session:
+                    rec = session.get(Asset, record_id)
+                    if rec is not None and rec.preview_id is None:
+                        pid = generate_video_preview_sync(session, rec, file_path)
+                        session.commit()
+                        if pid:
+                            logging.info("[VideoThumb] Created WEBP poster for %s", name)
+            except Exception as exc:
+                logging.warning("[VideoThumb] Failed generating poster for %s: %s", name, exc)
+    finally:
+        with _THUMB_QUEUE_LOCK:
+            for record_id, _, _ in items:
+                _THUMB_IN_FLIGHT.discard(record_id)
+
+
+@ROUTES.post("/api/assets/load-more-prior")
+@_require_assets_feature_enabled
+async def load_more_prior_assets(request: web.Request) -> web.Response:
+    """Increase the total visible asset window by 20 items up to _MAX_VISIBLE_ASSETS (240)."""
+    global _PRIOR_SESSION_CAP
+    _PRIOR_SESSION_CAP = min(_MAX_VISIBLE_ASSETS, _PRIOR_SESSION_CAP + 20)
+    return web.json_response({"prior_cap": _PRIOR_SESSION_CAP, "max_visible": _MAX_VISIBLE_ASSETS})
+
 @ROUTES.get("/api/assets")
 @_require_assets_feature_enabled
 async def list_assets_route(request: web.Request) -> web.Response:
     """
-    GET request to list assets.
+    GET request to list assets: returns an exact sliding window of N visible assets
+    (20 -> 40 -> 60 ... up to 240 max) plus 1 sentinel card at the end (N + 1 total).
     """
     if "metadata_filter" in request.query:
         return _build_error_response(
@@ -469,14 +524,25 @@ async def list_assets_route(request: web.Request) -> web.Response:
     except InvalidTagFilterError as e:
         return _build_error_response(400, "INVALID_TAG_FILTER", str(e), e.details)
 
+    if "preview" not in tags_all and "preview" not in tags_any and "preview" not in tags_none:
+        tags_none = list(tags_none) + ["preview"]
+
     sort = _validate_sort_field(q.sort)
     order = q.order
+    is_text_search = bool(q.name_contains)
+    window_cap = min(_MAX_VISIBLE_ASSETS, _PRIOR_SESSION_CAP)
 
-    try:
+    def _query_page():
         cursor_boundary = _decode_record_cursor(q.after, sort, order)
         cursor_supported = sort in _CURSOR_SORT_FIELDS
-        fetch_limit = q.limit + 1 if cursor_supported or not q.include_total else q.limit
+
+        # Block scroll-triggered follow-up pages past the N + 1 sliding window
+        if not is_text_search and (q.after is not None or q.offset > 0):
+            return [], 0, False, None
+
         with create_session() as session:
+            # Fetch N + 1 rows so we know if at least 1 older asset exists beyond window_cap
+            fetch_limit = (window_cap + 1) if not is_text_search else (min(q.limit, 50) + 1)
             records, tag_map, total = list_records_page(
                 session,
                 RecordPageSpec(
@@ -492,12 +558,58 @@ async def list_assets_route(request: web.Request) -> web.Response:
                     include_total=q.include_total,
                 ),
             )
-            next_cursor = None
-            has_extra = len(records) > q.limit
-            if has_extra:
-                records = records[: q.limit]
-                if cursor_supported:
-                    next_cursor = _encode_record_cursor(records[-1], sort, order)
+
+            hit_cap = False
+            hard_cap_reached = False
+            if not is_text_search:
+                if len(records) > window_cap:
+                    hit_cap = True
+                    records = records[:window_cap]
+                elif len(records) == window_cap:
+                    hit_cap = True
+
+                if hit_cap and window_cap >= _MAX_VISIBLE_ASSETS:
+                    hard_cap_reached = True
+
+                has_extra = False
+                next_cursor = None
+            else:
+                effective_limit = min(q.limit, 50)
+                has_extra = len(records) > effective_limit
+                if has_extra:
+                    records = records[:effective_limit]
+                next_cursor = (
+                    _encode_record_cursor(records[-1], sort, order)
+                    if (has_extra and cursor_supported and records)
+                    else None
+                )
+
+            from app.assets.previews import generate_video_preview_sync
+            from app.database.db import create_write_session
+
+            missing_videos = [
+                (record.id, record.content.path, record.name)
+                for record in records
+                if (
+                    record.preview_id is None
+                    and record.mime_type
+                    and record.mime_type.startswith("video/")
+                    and record.content is not None
+                    and not record.content.is_missing
+                )
+            ]
+            if missing_videos:
+                logging.info("[VideoThumb] Generating WEBP posters for %d video(s)...", len(missing_videos))
+                with create_write_session() as write_sess:
+                    for rec_id, fpath, rname in missing_videos:
+                        rec = write_sess.get(Asset, rec_id)
+                        if rec is not None and rec.preview_id is None:
+                            pid = generate_video_preview_sync(write_sess, rec, fpath)
+                            if pid:
+                                logging.info("[VideoThumb] Created WEBP poster for %s", rname)
+                    write_sess.commit()
+                session.expire_all()
+                records = [session.get(Asset, r.id) for r in records if session.get(Asset, r.id) is not None]
 
             preview_ids = sorted(
                 {record.preview_id for record in records if record.preview_id}
@@ -511,6 +623,43 @@ async def list_assets_route(request: web.Request) -> web.Response:
                 )
                 for record in records
             ]
+
+            # Append the 1 sentinel card at the end (making the returned list strictly N + 1)
+            if hit_cap and summaries:
+                oldest_utc = datetime(1970, 1, 1)
+                sentinel_tags = list(tags_all) if tags_all else ["output"]
+                if hard_cap_reached:
+                    sentinel_label = f"No more assets can be loaded — hard cap reached ({_MAX_VISIBLE_ASSETS} max; new renders push older items out)"
+                else:
+                    sentinel_label = f"Showing {window_cap} assets — Click to Load 20 More (max {_MAX_VISIBLE_ASSETS})"
+                summaries.append(
+                    schemas_out.Asset(
+                        id=f"00000000-0000-0000-0000-{window_cap:012d}",
+                        name=sentinel_label,
+                        display_name=sentinel_label,
+                        size=0,
+                        mime_type="text/plain",
+                        tags=sentinel_tags,
+                        user_metadata={
+                            "is_cap_sentinel": True,
+                            "hard_cap_reached": hard_cap_reached,
+                            "window_cap": window_cap,
+                            "max_visible": _MAX_VISIBLE_ASSETS,
+                        },
+                        metadata={"kind": "image", "width": 1, "height": 1},
+                        created_at=oldest_utc,
+                        updated_at=oldest_utc,
+                        last_access_time=oldest_utc,
+                    )
+                )
+
+            if not is_text_search:
+                total = len(summaries)
+
+        return summaries, total, has_extra, next_cursor
+
+    try:
+        summaries, total, has_extra, next_cursor = await asyncio.to_thread(_query_page)
     except InvalidCursorError as e:
         return _build_error_response(400, "INVALID_CURSOR", str(e))
 
