@@ -1,0 +1,27 @@
+<svg xmlns="http://w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
+  <defs>
+    <linearGradient id="bgLoad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="accentBlue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Card frame -->
+  <rect x="8" y="8" width="496" height="496" rx="28" fill="url(#bgLoad)" stroke="#3b82f6" stroke-width="5" stroke-dasharray="14 10"/>
+
+  <!-- Subtle stacked media cards behind icon -->
+  <rect x="166" y="106" width="180" height="132" rx="14" fill="#1e293b" stroke="#475569" stroke-width="3" transform="rotate(-6 256 172)"/>
+  <rect x="166" y="114" width="180" height="132" rx="14" fill="#0f172a" stroke="#64748b" stroke-width="3" transform="rotate(4 256 180)"/>
+
+  <!-- Primary circular action badge -->
+  <circle cx="256" cy="212" r="68" fill="url(#accentBlue)" opacity="0.18"/>
+  <circle cx="256" cy="212" r="52" fill="url(#accentBlue)"/>
+
+  <!-- Downward arrow / plus icon -->
+  <path d="M256 186v44m0 0l-18-18m18 18l18-18" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M234 242h44" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round"/>
+</svg>
