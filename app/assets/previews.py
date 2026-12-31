@@ -5,18 +5,17 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import mimetypes
 import os
 import time
 import uuid
 
-import json
 
 import av
 import numpy as np
 import torch
 from PIL import Image
-from PIL.Image import Exif
 
 import folder_paths
 from app.assets.database.models import Asset
@@ -134,23 +133,10 @@ async def generate_upload_preview(asset_id: str, path: str | None, preview_id: s
         emit("previews.generated", elapsed_ms=int((time.monotonic() - started) * 1000))
     return linked
     
-def _build_comfy_webp_exif(video_metadata: dict) -> bytes | None:
-    if not video_metadata:
-        return None
-    exif = Exif()
-    if "prompt" in video_metadata:
-        raw_prompt = video_metadata["prompt"]
-        exif[0x0110] = f"prompt:{raw_prompt}" if isinstance(raw_prompt, str) else f"prompt:{json.dumps(raw_prompt)}"
-    next_tag = 0x010F
-    for key, value in video_metadata.items():
-        if key == "prompt" or next_tag < 0x0100:
-            continue
-        exif[next_tag] = f"{key}:{value}" if isinstance(value, str) else f"{key}:{json.dumps(value)}"
-        next_tag -= 1
-    return exif.tobytes() if len(exif) > 0 else None
-
-
 def generate_video_preview_sync(session, asset_record: Asset, file_path: str) -> str | None:
+    """Decode the first frame of a video into a lightweight local 320px WEBP preview
+    and link it to ``asset_record.preview_id`` so the UI grid loads a fast local poster
+    instead of streaming raw video over SMB."""
     if asset_record.preview_id is not None:
         return asset_record.preview_id
 
@@ -160,7 +146,6 @@ def generate_video_preview_sync(session, asset_record: Asset, file_path: str) ->
 
     try:
         with av.open(file_path) as container:
-            video_meta = dict(container.metadata or {})
             frame = next(container.decode(video=0), None)
             if frame is None:
                 return None
@@ -169,11 +154,7 @@ def generate_video_preview_sync(session, asset_record: Asset, file_path: str) ->
                 new_h = max(1, int(img.height * (320 / img.width)))
                 img = img.resize((320, new_h), Image.Resampling.BILINEAR)
             buffer = io.BytesIO()
-            exif_bytes = _build_comfy_webp_exif(video_meta)
-            save_kwargs = {"format": "WEBP", "quality": 75}
-            if exif_bytes:
-                save_kwargs["exif"] = exif_bytes
-            img.save(buffer, **save_kwargs)
+            img.save(buffer, format="WEBP", quality=75)
             webp_bytes = buffer.getvalue()
 
         os.makedirs(directory, exist_ok=True)
@@ -192,10 +173,12 @@ def generate_video_preview_sync(session, asset_record: Asset, file_path: str) ->
         )
         asset_record.preview_id = preview_record.id
         return preview_record.id
-    except Exception:
+    except Exception as exc:
+        logging.warning("[VideoThumb] Failed to generate WEBP poster for %s: %s", file_path, exc)
         if os.path.exists(out_path):
             try:
                 os.remove(out_path)
             except OSError:
                 pass
         return None
+

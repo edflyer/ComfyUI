@@ -12,7 +12,10 @@ import json
 import numpy as np
 import math
 import os
+import time
+import shutil
 import struct
+import tempfile
 import torch
 from .._util import VideoContainer, VideoCodec, VideoComponents, normalize_crop_rect
 import comfy.memory_management
@@ -22,6 +25,8 @@ import comfy_aimdo.torch
 import ctypes
 import logging
 import psutil
+
+
 
 
 VIDEO_ENCODERS = {
@@ -45,11 +50,15 @@ def _resolve_hardware_encoder(
     if codec not in _HW_ENCODER_CANDIDATES or pix_fmt.startswith("yuva"):
         return None
 
-    cache_key = (codec, pix_fmt)
+    # H.264 NVENC hardware caps at 4096x4096; escalate >4096px frames to HEVC/AV1 NVENC (up to 8192x8192)
+    is_8k = max(width, height) > 4096
+    candidates = ("hevc_nvenc", "av1_nvenc", "hevc_amf", "av1_amf", "hevc_vaapi", "av1_vaapi") if (is_8k and codec == VideoCodec.H264) else _HW_ENCODER_CANDIDATES[codec]
+
+    cache_key = (codec, pix_fmt, is_8k)
     if cache_key in _HW_PROBE_CACHE:
         return _HW_PROBE_CACHE[cache_key]
 
-    for enc_name in _HW_ENCODER_CANDIDATES[codec]:
+    for enc_name in candidates:
         try:
             av.codec.Codec(enc_name, "w")
         except Exception:
@@ -70,23 +79,50 @@ def _resolve_hardware_encoder(
                 ctx.hw_frames_ctx = frames_ctx
                 ctx.open()
                 _HW_PROBE_CACHE[cache_key] = (enc_name, hw_ctx)
-                logging.info("[VideoHW] Selected Linux VAAPI hardware encoder: %s (%s)", enc_name, pix_fmt)
+                print("[VideoHW] Selected Linux VAAPI hardware encoder: %s (%s)" % (enc_name, pix_fmt), flush=True)
                 return _HW_PROBE_CACHE[cache_key]
             else:
                 ctx = av.CodecContext.create(enc_name, "w")
-                ctx.width = max(64, width)
-                ctx.height = max(64, height)
+                ctx.width = max(256, (width + 1) & ~1)
+                ctx.height = max(256, (height + 1) & ~1)
                 ctx.pix_fmt = pix_fmt
                 ctx.time_base = Fraction(1, 30)
                 ctx.open()
                 _HW_PROBE_CACHE[cache_key] = (enc_name, None)
-                logging.info("[VideoHW] Selected GPU hardware encoder: %s (%s)", enc_name, pix_fmt)
+                print("[VideoHW] Selected GPU hardware encoder: %s (%s)" % (enc_name, pix_fmt), flush=True)
                 return _HW_PROBE_CACHE[cache_key]
         except Exception:
             continue
 
     _HW_PROBE_CACHE[cache_key] = None
     return None
+
+
+
+def _create_local_stage_path(dest) -> tuple[str | io.BytesIO, str | None]:
+    if not isinstance(dest, (str, os.PathLike)):
+        return dest, None
+    import folder_paths
+    local_tmp_dir = folder_paths.get_temp_directory()
+    os.makedirs(local_tmp_dir, exist_ok=True)
+    ext = os.path.splitext(os.fspath(dest))[1] or ".mp4"
+    fd, tmp_path = tempfile.mkstemp(prefix="comfy_vid_stage_", suffix=ext, dir=local_tmp_dir)
+    os.close(fd)
+    return tmp_path, tmp_path
+
+
+def _finalize_local_stage(dest, tmp_path: str | None, encode_ms: int, mode_label: str) -> None:
+    if tmp_path is None:
+        return
+    t_move = time.perf_counter()
+    os.makedirs(os.path.dirname(os.path.abspath(os.fspath(dest))), exist_ok=True)
+    shutil.move(tmp_path, os.fspath(dest))
+    move_ms = int((time.perf_counter() - t_move) * 1000)
+    print(
+        "[VideoHW] %s finished in %d ms; SMB transfer finished in %d ms -> %s"
+        % (mode_label, encode_ms, move_ms, os.path.basename(os.fspath(dest))),
+        flush=True,
+    )
 
 
 def _hw_encoder_options(encoder_name: str, crf: float | None, preset: str | None = None) -> dict[str, str]:
@@ -977,7 +1013,7 @@ class VideoFromFile(VideoInput):
 
     def save_to(
         self,
-        path: str | io.BytesIO,
+        path: str,
         format: VideoContainer = VideoContainer.AUTO,
         codec: VideoCodec = VideoCodec.AUTO,
         metadata: Optional[dict] = None,
@@ -987,81 +1023,105 @@ class VideoFromFile(VideoInput):
         preset: str | None = None,
         chroma_subsampling: str | None = None,
     ):
-        if color_space is not None and color_space not in VIDEO_COLOR_TRANSFERS:
-            raise ValueError(f"Unsupported video color space: {color_space}")
-        _, output_format, _ = video_output_config(path, format, codec)
+        """Save the video to a file path or BytesIO buffer."""
         if isinstance(self.__file, io.BytesIO):
-            self.__file.seek(0)  # Reset the BytesIO object to the beginning
+            self.__file.seek(0)
+        encode_target, stage_tmp_path = _create_local_stage_path(path)
+        t_stage_start = time.perf_counter()
+        try:
+            self._save_to_target(
+                encode_target,
+                format=format,
+                codec=codec,
+                metadata=metadata,
+                bit_depth=bit_depth,
+                crf=crf,
+                color_space=color_space,
+                preset=preset,
+                chroma_subsampling=chroma_subsampling,
+            )
+            encode_ms = int((time.perf_counter() - t_stage_start) * 1000)
+            _finalize_local_stage(path, stage_tmp_path, encode_ms, "VideoFromFile save")
+            stage_tmp_path = None
+        finally:
+            if stage_tmp_path is not None and os.path.exists(stage_tmp_path):
+                try:
+                    os.remove(stage_tmp_path)
+                except OSError:
+                    pass
+
+    def _save_to_target(
+        self,
+        path: str,
+        format: VideoContainer = VideoContainer.AUTO,
+        codec: VideoCodec = VideoCodec.AUTO,
+        metadata: Optional[dict] = None,
+        bit_depth: int | None = None,
+        crf: float | None = None,
+        color_space: str | None = None,
+        preset: str | None = None,
+        chroma_subsampling: str | None = None,
+    ):
         with av.open(self.__file, mode='r') as container:
             container_format = container.format.name
-            video_stream = container.streams.video[0] if len(container.streams.video) > 0 else None
-            video_encoding = video_stream.codec.canonical_name if video_stream is not None else None
+            video_stream = self._get_first_video_stream(container)
             source_bit_depth = video_stream_bit_depth(video_stream)
-            source_color_space = video_stream_color_space(video_stream)
-            if source_color_space is not None and color_space is not None and source_color_space != color_space:
-                raise ValueError(
-                    f"Cannot save {source_color_space} video as {color_space} without color conversion; "
-                    f"use auto or {source_color_space}"
-                )
-            reuse_streams = True
-            if format != VideoContainer.AUTO and VIDEO_CONTAINER_FORMATS[VideoContainer(format)] not in container_format.split(","):
-                reuse_streams = False
-            if output_format == VideoContainer.WEBM and not webm_streams_compatible(container.streams):
-                reuse_streams = False
-            if output_format == VideoContainer.MP4 and video_encoding == "prores":
-                reuse_streams = False
-            if codec != VideoCodec.AUTO and codec != video_encoding and video_encoding is not None:
-                reuse_streams = False
-            if bit_depth is not None and video_encoding is not None and bit_depth != source_bit_depth:
-                reuse_streams = False
-            if crf is not None:
-                reuse_streams = False
-            if chroma_subsampling is not None:
-                reuse_streams = False
-            if color_space is not None:
-                reuse_streams = False
-            if self.__start_time or self.__duration:
-                reuse_streams = False
-            if self.__crop is not None:
-                reuse_streams = False
+            source_chroma = video_stream_chroma_subsampling(video_stream)
+            source_color = video_stream_color_space(video_stream)
+            requested_codec = VideoCodec(codec)
+            _, output_format, output_codec = video_output_config(path, format, codec)
 
-            if not reuse_streams:
+            needs_transcode = (
+                self.__start_time != 0
+                or self.__duration != 0
+                or self.__crop is not None
+                or crf is not None
+                or (bit_depth is not None and bit_depth != source_bit_depth)
+                or (chroma_subsampling is not None and chroma_subsampling != source_chroma)
+                or (color_space is not None and color_space != source_color)
+                or (requested_codec != VideoCodec.AUTO and video_stream.codec.canonical_name != requested_codec.value)
+                or (output_format == VideoContainer.WEBM and not webm_streams_compatible(container.streams))
+                or (output_format == VideoContainer.MP4 and video_stream.codec.canonical_name == "prores")
+            )
+            if needs_transcode:
                 if bit_depth is None:
                     bit_depth = source_bit_depth
-                return self._save_transcoded(container, path, format=format, codec=codec, metadata=metadata, bit_depth=bit_depth, crf=crf, color_space=color_space, preset=preset, chroma_subsampling=chroma_subsampling)
+                return self._save_transcoded(
+                    container,
+                    path,
+                    format=format,
+                    codec=output_codec,
+                    metadata=metadata,
+                    bit_depth=bit_depth,
+                    crf=crf,
+                    color_space=color_space,
+                    preset=preset,
+                    chroma_subsampling=chroma_subsampling,
+                )
 
-            streams = container.streams
-
+            print("[VideoHW] Stream-copying VideoFromFile (%s) to local NVMe stage" % (video_stream.codec.canonical_name), flush=True)
             open_kwargs = get_open_write_kwargs(path, container_format, format)
             with av.open(path, **open_kwargs) as output_container:
-                # Add metadata before writing any streams
                 write_output_metadata(container, output_container, metadata)
-
-                # Add streams to the new container. Streams with no codec context cannot be used as an output template.
                 stream_map = {}
                 hevc_filters = {}
-                for stream in streams:
-                    if isinstance(stream, (av.VideoStream, av.AudioStream, SubtitleStream)):
-                        if stream.codec_context is None:
-                            logging.warning("Skipping %s stream %d with unsupported codec", stream.type, stream.index)
-                            continue
-                        out_stream = output_container.add_stream_from_template(template=stream, opaque=True)
-                        if stream.codec.canonical_name == "prores":
-                            out_stream.codec_context.codec_tag = stream.codec_context.codec_tag
-                        hevc_filter = isobmff_hevc_filter(output_container, stream, out_stream)
-                        if hevc_filter is not None:
-                            hevc_filters[stream] = hevc_filter
-                        stream_map[stream] = out_stream
+                for stream in container.streams:
+                    if stream.codec_context is None:
+                        continue
+                    out_stream = output_container.add_stream_from_template(stream, opaque=True)
+                    hevc_filter = isobmff_hevc_filter(output_container, stream, out_stream)
+                    if hevc_filter is not None:
+                        hevc_filters[stream.index] = hevc_filter
+                    stream_map[stream.index] = out_stream
 
-                # Write packets to the new container
-                for packet in container.demux():
-                    if packet.stream in stream_map and packet.dts is not None:
-                        out_stream = stream_map[packet.stream]
-                        hevc_filter = hevc_filters.get(packet.stream)
-                        for out_packet in filter_hevc_packet(hevc_filter, packet) if hevc_filter else (packet,):
-                            out_packet.stream = out_stream
-                            output_container.mux(out_packet)
-
+                for packet in container.demux(*[s for s in container.streams if s.index in stream_map]):
+                    if packet.dts is None:
+                        continue
+                    out_stream = stream_map[packet.stream.index]
+                    hevc_filter = hevc_filters.get(packet.stream.index)
+                    for pkt in filter_hevc_packet(hevc_filter, packet) if hevc_filter else (packet,):
+                        pkt.stream = out_stream
+                        output_container.mux(pkt)
     def _save_transcoded(
         self,
         container: InputContainer,
@@ -1263,11 +1323,22 @@ class VideoFromFile(VideoInput):
                             output = av.open(path, **open_kwargs)
                             # Add metadata before writing any streams
                             write_output_metadata(container, output, metadata)
-                            out_video = output.add_stream(VIDEO_ENCODERS[output_codec], rate=rate)
-                            out_video.width = out_width
-                            out_video.height = out_height
-                            out_video.pix_fmt = pix_fmt
-                            out_video.options = video_encoder_options(output_codec, crf, preset, pix_fmt)
+                            hw_enc = _resolve_hardware_encoder(output_codec, pix_fmt, out_width, out_height, rate) if (out_width >= 160 and out_height >= 64 and out_width % 2 == 0 and out_height % 2 == 0) else None
+                            if hw_enc is not None and hw_enc[1] is None:
+                                hw_name = hw_enc[0]
+                                out_video = output.add_stream(hw_name, rate=rate)
+                                out_video.width = out_width
+                                out_video.height = out_height
+                                out_video.pix_fmt = pix_fmt
+                                out_video.options = _hw_encoder_options(hw_name, crf, preset)
+                                print("[VideoHW] Transcoding (%dx%d, %s) using GPU encoder: %s" % (out_width, out_height, pix_fmt, hw_name), flush=True)
+                            else:
+                                out_video = output.add_stream(VIDEO_ENCODERS[output_codec], rate=rate)
+                                out_video.width = out_width
+                                out_video.height = out_height
+                                out_video.pix_fmt = pix_fmt
+                                out_video.options = video_encoder_options(output_codec, crf, preset, pix_fmt)
+                                print("[VideoHW] Transcoding (%dx%d, %s) using CPU fallback: %s" % (out_width, out_height, pix_fmt, VIDEO_ENCODERS[output_codec]), flush=True)
                             if preserve_source_color:
                                 copy_color_properties(video_stream, out_video.codec_context)
                             elif color_space is not None:
@@ -1536,104 +1607,119 @@ class VideoFromComponents(VideoInput):
         pix_fmt = video_pixel_format(output_codec, bit_depth, chroma_subsampling, has_alpha)
         save_alpha = pix_fmt.startswith("yuva")
         high_bit_depth = av.VideoFormat(pix_fmt).components[0].bits > 8
-        with av.open(path, **open_kwargs) as output:
-            # Add metadata before writing any streams
-            if metadata is not None:
-                for key, value in metadata.items():
-                    output.metadata[key] = json.dumps(value)
+        encode_target, stage_tmp_path = _create_local_stage_path(path)
+        t_stage_start = time.perf_counter()
+        try:
+            with av.open(encode_target, **open_kwargs) as output:
+                # Add metadata before writing any streams
+                if metadata is not None:
+                    for key, value in metadata.items():
+                        output.metadata[key] = json.dumps(value)
 
-            frame_rate = Fraction(round(self.__components.frame_rate * 1000), 1000)
-            vid_w = self.__components.images.shape[2]
-            vid_h = self.__components.images.shape[1]
-            hw_enc = _resolve_hardware_encoder(output_codec, pix_fmt, vid_w, vid_h, frame_rate)
-            vaapi_frames_ctx = None
+                frame_rate = Fraction(round(self.__components.frame_rate * 1000), 1000)
+                vid_w = self.__components.images.shape[2]
+                vid_h = self.__components.images.shape[1]
+                hw_enc = _resolve_hardware_encoder(output_codec, pix_fmt, vid_w, vid_h, frame_rate) if (vid_w >= 160 and vid_h >= 64 and vid_w % 2 == 0 and vid_h % 2 == 0) else None
+                vaapi_frames_ctx = None
 
-            if hw_enc is not None:
-                hw_name, hw_ctx = hw_enc
-                video_stream = output.add_stream(hw_name, rate=frame_rate)
-                video_stream.width = vid_w
-                video_stream.height = vid_h
-                if hw_ctx is not None:
-                    video_stream.pix_fmt = "vaapi"
-                    video_stream.codec_context.hw_device_ctx = hw_ctx
-                    vaapi_frames_ctx = av.hwframe.HWFramesContext(
-                        hw_ctx, width=vid_w, height=vid_h, sw_format=pix_fmt
-                    )
-                    video_stream.codec_context.hw_frames_ctx = vaapi_frames_ctx
+                if hw_enc is not None:
+                    hw_name, hw_ctx = hw_enc
+                    video_stream = output.add_stream(hw_name, rate=frame_rate)
+                    video_stream.width = vid_w
+                    video_stream.height = vid_h
+                    if hw_ctx is not None:
+                        video_stream.pix_fmt = "vaapi"
+                        video_stream.codec_context.hw_device_ctx = hw_ctx
+                        vaapi_frames_ctx = av.hwframe.HWFramesContext(
+                            hw_ctx, width=vid_w, height=vid_h, sw_format=pix_fmt
+                        )
+                        video_stream.codec_context.hw_frames_ctx = vaapi_frames_ctx
+                    else:
+                        video_stream.pix_fmt = pix_fmt
+                    video_stream.options = _hw_encoder_options(hw_name, crf, preset)
+                    print("[VideoHW] Encoding %d frames (%dx%d, %s) using GPU encoder: %s" % (self.__components.images.shape[0], vid_w, vid_h, pix_fmt, hw_name), flush=True)
                 else:
+                    video_stream = output.add_stream(VIDEO_ENCODERS[output_codec], rate=frame_rate)
+                    video_stream.width = vid_w
+                    video_stream.height = vid_h
                     video_stream.pix_fmt = pix_fmt
-                video_stream.options = _hw_encoder_options(hw_name, crf, preset)
-            else:
-                video_stream = output.add_stream(VIDEO_ENCODERS[output_codec], rate=frame_rate)
-                video_stream.width = vid_w
-                video_stream.height = vid_h
-                video_stream.pix_fmt = pix_fmt
-                video_stream.options = video_encoder_options(output_codec, crf, preset, pix_fmt)
+                    video_stream.options = video_encoder_options(output_codec, crf, preset, pix_fmt)
+                    print("[VideoHW] Encoding %d frames (%dx%d, %s) using CPU fallback: %s" % (self.__components.images.shape[0], vid_w, vid_h, pix_fmt, VIDEO_ENCODERS[output_codec]), flush=True)
 
-            if color_space is not None:
-                set_video_color_properties(video_stream.codec_context, color_space)
-
-            # Create an audio stream
-            audio_sample_rate = 1
-            audio_resampler = None
-            audio_stream: Optional[av.AudioStream] = None
-            if self.__components.audio:
-                source_audio_sample_rate = int(self.__components.audio['sample_rate'])
-                audio_sample_rate = 48000 if output_format == VideoContainer.WEBM else source_audio_sample_rate
-                waveform = self.__components.audio['waveform']
-                waveform = waveform[0, :, :math.ceil((source_audio_sample_rate / frame_rate) * self.__components.images.shape[0])]
-                layout = {1: 'mono', 2: 'stereo', 6: '5.1'}.get(waveform.shape[0], 'stereo')
-                audio_codec = "libopus" if output_format == VideoContainer.WEBM else "aac"
-                audio_stream = output.add_stream(audio_codec, rate=audio_sample_rate, layout=layout)
-                if audio_sample_rate != source_audio_sample_rate:
-                    audio_resampler = av.audio.resampler.AudioResampler(format="fltp", layout=layout, rate=audio_sample_rate)
-
-            # Encode video
-            for i, frame in enumerate(self.__components.images):
-                if save_alpha and self.__components.alpha is not None:
-                    frame = torch.cat((frame[..., :3], self.__components.alpha[i].reshape(*frame.shape[:2], 1).to(frame)), dim=-1)
-                elif not save_alpha:
-                    frame = frame[..., :3]
-                if high_bit_depth:
-                    # Keep 16-bit precision until conversion to the encoder's pixel format.
-                    img = (frame.float() * 65535).clamp(0, 65535).cpu().numpy().astype(np.uint16)
-                    frame = av.VideoFrame.from_ndarray(img, format="rgba64le" if save_alpha else "rgb48le")
-                else:
-                    img = (frame * 255).clamp(0, 255).byte().cpu().numpy()
-                    frame = av.VideoFrame.from_ndarray(img, format='rgba' if save_alpha else 'rgb24')
-                dst_colorspace = None
-                if color_space == "sRGB":
-                    dst_colorspace = BT709_NCL
-                elif color_space in HDR_COLOR_TRANSFERS:
-                    dst_colorspace = BT2020_NCL
-                frame = frame.reformat(format=pix_fmt, dst_colorspace=dst_colorspace)
                 if color_space is not None:
-                    set_video_color_properties(frame, color_space)
-                if vaapi_frames_ctx is not None:
-                    hw_frame = vaapi_frames_ctx.alloc()
-                    hw_frame.hwupload(frame)
-                    hw_frame.pts = frame.pts
-                    frame = hw_frame
-                packet = video_stream.encode(frame)
+                    set_video_color_properties(video_stream.codec_context, color_space)
+
+                # Create an audio stream
+                audio_sample_rate = 1
+                audio_resampler = None
+                audio_stream: Optional[av.AudioStream] = None
+                if self.__components.audio:
+                    source_audio_sample_rate = int(self.__components.audio['sample_rate'])
+                    audio_sample_rate = 48000 if output_format == VideoContainer.WEBM else source_audio_sample_rate
+                    waveform = self.__components.audio['waveform']
+                    waveform = waveform[0, :, :math.ceil((source_audio_sample_rate / frame_rate) * self.__components.images.shape[0])]
+                    layout = {1: 'mono', 2: 'stereo', 6: '5.1'}.get(waveform.shape[0], 'stereo')
+                    audio_codec = "libopus" if output_format == VideoContainer.WEBM else "aac"
+                    audio_stream = output.add_stream(audio_codec, rate=audio_sample_rate, layout=layout)
+                    if audio_sample_rate != source_audio_sample_rate:
+                        audio_resampler = av.audio.resampler.AudioResampler(format="fltp", layout=layout, rate=audio_sample_rate)
+
+                # Encode video
+                for i, frame in enumerate(self.__components.images):
+                    if save_alpha and self.__components.alpha is not None:
+                        frame = torch.cat((frame[..., :3], self.__components.alpha[i].reshape(*frame.shape[:2], 1).to(frame)), dim=-1)
+                    elif not save_alpha:
+                        frame = frame[..., :3]
+                    if high_bit_depth:
+                        # Keep 16-bit precision until conversion to the encoder's pixel format.
+                        img = (frame.float() * 65535).clamp(0, 65535).cpu().numpy().astype(np.uint16)
+                        frame = av.VideoFrame.from_ndarray(img, format="rgba64le" if save_alpha else "rgb48le")
+                    else:
+                        img = (frame * 255).clamp(0, 255).byte().cpu().numpy()
+                        frame = av.VideoFrame.from_ndarray(img, format='rgba' if save_alpha else 'rgb24')
+                    dst_colorspace = None
+                    if color_space == "sRGB":
+                        dst_colorspace = BT709_NCL
+                    elif color_space in HDR_COLOR_TRANSFERS:
+                        dst_colorspace = BT2020_NCL
+                    frame = frame.reformat(format=pix_fmt, dst_colorspace=dst_colorspace)
+                    if color_space is not None:
+                        set_video_color_properties(frame, color_space)
+                    if vaapi_frames_ctx is not None:
+                        hw_frame = vaapi_frames_ctx.alloc()
+                        hw_frame.hwupload(frame)
+                        hw_frame.pts = frame.pts
+                        frame = hw_frame
+                    packet = video_stream.encode(frame)
+                    output.mux(packet)
+
+                # Flush video
+                packet = video_stream.encode(None)
                 output.mux(packet)
 
-            # Flush video
-            packet = video_stream.encode(None)
-            output.mux(packet)
-
-            if audio_stream and self.__components.audio:
-                frame = av.AudioFrame.from_ndarray(waveform.float().cpu().contiguous().numpy(), format='fltp', layout=layout)
-                frame.sample_rate = source_audio_sample_rate
-                frame.pts = 0
-                frames = [frame] if audio_resampler is None else audio_resampler.resample(frame)
-                for frame in frames:
-                    output.mux(audio_stream.encode(frame))
-                if audio_resampler is not None:
-                    for frame in audio_resampler.resample(None):
+                if audio_stream and self.__components.audio:
+                    frame = av.AudioFrame.from_ndarray(waveform.float().cpu().contiguous().numpy(), format='fltp', layout=layout)
+                    frame.sample_rate = source_audio_sample_rate
+                    frame.pts = 0
+                    frames = [frame] if audio_resampler is None else audio_resampler.resample(frame)
+                    for frame in frames:
                         output.mux(audio_stream.encode(frame))
+                    if audio_resampler is not None:
+                        for frame in audio_resampler.resample(None):
+                            output.mux(audio_stream.encode(frame))
 
-                # Flush encoder
-                output.mux(audio_stream.encode(None))
+                    # Flush encoder
+                    output.mux(audio_stream.encode(None))
+
+            encode_ms = int((time.perf_counter() - t_stage_start) * 1000)
+            _finalize_local_stage(path, stage_tmp_path, encode_ms, "VideoFromComponents encode")
+            stage_tmp_path = None
+        finally:
+            if stage_tmp_path is not None and os.path.exists(stage_tmp_path):
+                try:
+                    os.remove(stage_tmp_path)
+                except OSError:
+                    pass
 
     def as_trimmed(
         self,

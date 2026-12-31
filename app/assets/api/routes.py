@@ -497,23 +497,6 @@ def _generate_missing_video_thumbs_bg(items: list[tuple[str, str, str]]) -> None
                 _THUMB_IN_FLIGHT.discard(record_id)
 
 
-@ROUTES.get("/api/assets/cap-sentinel-badge")
-async def cap_sentinel_badge_route(request: web.Request) -> web.Response:
-    """Serve a lightweight 1:1 SVG card graphic so AssetCard renders the sentinel with native dimensions."""
-    hard_cap = request.query.get("hard_cap") == "1"
-    window_cap = request.query.get("cap", "20")
-    if hard_cap:
-        bg, border, title, sub = "#29180a", "#b45309", "Hard Cap Reached (240 Max)", "New renders push older items out"
-    else:
-        bg, border, title, sub = "#18181b", "#52525b", f"Showing {window_cap} Assets", "Click to Load 20 More"
-
-    svg = f"""<svg xmlns="http://w3.org" width="512" height="512" viewBox="0 0 512 512">
-            <rect x="8" y="8" width="496" height="496" rx="24" fill="{bg}" stroke="{border}" stroke-width="6" stroke-dasharray="16 10"/>
-            <text x="256" y="236" fill="#f4f4f5" font-family="system-ui, sans-serif" font-size="28" font-weight="600" text-anchor="middle">{title}</text>
-            <text x="256" y="284" fill="#a1a1aa" font-family="system-ui, sans-serif" font-size="22" text-anchor="middle">{sub}</text>
-            </svg>"""
-    return web.Response(text=svg, content_type="image/svg+xml")
-
 @ROUTES.post("/api/assets/load-more-prior")
 @_require_assets_feature_enabled
 async def load_more_prior_assets(request: web.Request) -> web.Response:
